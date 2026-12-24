@@ -1,1 +1,256 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0f172a" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <title>NOAA Route & Local Weather Tracker</title>
+  <link rel="stylesheet" href="https://unpkg.com" />
+  <style>
+    :root {
+      --bg: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --warn: #ef4444;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    body { background: var(--bg); color: var(--text); padding: 12px; max-width: 900px; margin: 0 auto; }
+    header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap: 8px; }
+    h1 { font-size: 1.15rem; font-weight: 700; color: var(--accent); }
+    .btn { background: #2563eb; color: #fff; border: none; padding: 8px 12px; border-radius: 8px; font-size: 0.85rem; font-weight: 600; cursor: pointer; }
+    .btn-secondary { background: var(--card); border: 1px solid var(--border); color: var(--text); }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 12px; margin-bottom: 12px; }
+    .local-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+    .badge { font-size: 0.72rem; padding: 2px 8px; border-radius: 999px; background: #0284c7; color: #fff; }
+    .local-temp { font-size: 1.5rem; font-weight: 700; margin-bottom: 4px; }
+    .muted { color: var(--muted); font-size: 0.85rem; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 8px; }
+    @media (max-width: 540px) { .grid { grid-template-columns: 1fr; } }
+    label { display: block; font-size: 0.75rem; color: var(--muted); margin-bottom: 4px; }
+    input { width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); background: #0f172a; color: var(--text); font-size: 0.9rem; }
+    #map { height: 280px; width: 100%; border-radius: 10px; margin-bottom: 12px; z-index: 1; }
+    .alert-box { background: rgba(239, 68, 68, 0.15); border-left: 4px solid var(--warn); padding: 8px 10px; border-radius: 6px; margin-top: 8px; font-size: 0.85rem; }
+    .waypoint { border-top: 1px solid var(--border); padding: 10px 0; }
+    .waypoint:first-child { border-top: none; padding-top: 0; }
+    .wp-top { display: flex; justify-content: space-between; font-weight: 600; margin-bottom: 4px; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>NOAA Live Weather & Route</h1>
+    <button class="btn btn-secondary" onclick="toggleFullscreen()">Full Screen</button>
+  </header>
 
+  <div class="card" id="localCard">
+    <div class="local-header">
+      <strong id="localTitle">Detecting GPS Location...</strong>
+      <span class="badge" id="gpsStatus">Auto-GPS</span>
+    </div>
+    <div id="localBody" class="muted">Requesting location permission for live NWS conditions...</div>
+    <div id="localAlerts"></div>
+  </div>
+
+  <div class="card">
+    <div class="grid">
+      <div>
+        <label>Departure City</label>
+        <input type="text" id="startCity" value="Oakton, VA" />
+      </div>
+      <div>
+        <label>Arrival City</label>
+        <input type="text" id="endCity" value="Hoboken, NJ" />
+      </div>
+      <div>
+        <label>Departure Date & Time</label>
+        <input type="datetime-local" id="departTime" />
+      </div>
+      <div style="display:flex; align-items:flex-end;">
+        <button class="btn" style="width:100%;" onclick="updateRoute()">Update Route Forecast</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="map"></div>
+
+  <div class="card">
+    <h2 style="font-size:1rem; margin-bottom:10px;">Route Checkpoints & NWS Warnings</h2>
+    <div id="routeResults" class="muted">Loading route forecast...</div>
+  </div>
+
+  <script src="https://unpkg.com"></script>
+  <script>
+    const map = L.map('map').setView([39.7, -75.6], 7);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; OpenStreetMap'
+    }).addTo(map);
+
+    L.tileLayer('https://iastate.edu{z}/{x}/{y}.png', {
+      opacity: 0.55,
+      attribution: 'NOAA/IEM NEXRAD'
+    }).addTo(map);
+
+    let routeLayer = L.layerGroup().addTo(map);
+    let userMarker = null;
+
+    const now = new Date();
+    now.setMinutes(now.getMinutes() - now.getTimezoneOffset());
+    document.getElementById('departTime').value = now.toISOString().slice(0, 16);
+
+    function toggleFullscreen() {
+      if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen().catch(() => {});
+      } else {
+        document.exitFullscreen().catch(() => {});
+      }
+    }
+
+    async function fetchNWSPoint(lat, lon) {
+      const pointRes = await fetch(`https://weather.gov{lat.toFixed(4)},${lon.toFixed(4)}`);
+      if (!pointRes.ok) throw new Error('NWS point lookup failed');
+      const pointData = await pointRes.json();
+      const city = pointData.properties.relativeLocation.properties.city;
+      const state = pointData.properties.relativeLocation.properties.state;
+
+      const [hourlyRes, alertRes] = await Promise.all([
+        fetch(pointData.properties.forecastHourly),
+        fetch(`https://weather.gov{lat.toFixed(4)},${lon.toFixed(4)}`)
+      ]);
+
+      const hourlyData = await hourlyRes.json();
+      const alertData = await alertRes.json();
+
+      return {
+        label: `${city}, ${state}`,
+        periods: hourlyData.properties.periods,
+        alerts: alertData.features || []
+      };
+    }
+
+    async function refreshLocal(lat, lon, sourceLabel = 'Live GPS') {
+      try {
+        document.getElementById('gpsStatus').textContent = sourceLabel;
+        const data = await fetchNWSPoint(lat, lon);
+        const current = data.periods[0];
+        document.getElementById('localTitle').textContent = `Local: ${data.label}`;
+        document.getElementById('localBody').innerHTML = `
+          <div class="local-temp">${current.temperature}°${current.temperatureUnit} — ${current.shortForecast}</div>
+          <div>Wind: ${current.windSpeed} ${current.windDirection} | Precip Chance: ${current.probabilityOfPrecipitation?.value ?? 0}%</div>
+          <div style="font-size:0.75rem; margin-top:4px;">Auto-updated: ${new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})}</div>
+        `;
+        document.getElementById('localAlerts').innerHTML = data.alerts.map(a => `
+          <div class="alert-box"><strong>${a.properties.event}:</strong> ${a.properties.headline}</div>
+        `).join('');
+
+        if (userMarker) map.removeLayer(userMarker);
+        userMarker = L.circleMarker([lat, lon], { radius: 8, color: '#38bdf8', fillOpacity: 0.9 })
+          .addTo(map).bindPopup(`You: ${data.label}`);
+      } catch (e) {
+        document.getElementById('localBody').textContent = 'Unable to load NWS local data right now.';
+      }
+    }
+
+    let lastCoords = { lat: 38.8809, lon: -77.3008 };
+    function startAutoGPS() {
+      if ('geolocation' in navigator) {
+        navigator.geolocation.watchPosition(
+          (pos) => {
+            lastCoords = { lat: pos.coords.latitude, lon: pos.coords.longitude };
+            refreshLocal(lastCoords.lat, lastCoords.lon, 'Live GPS');
+          },
+          () => {
+            refreshLocal(lastCoords.lat, lastCoords.lon, 'Default: Oakton, VA');
+          },
+          { enableHighAccuracy: true, maximumAge: 60000 }
+        );
+      } else {
+        refreshLocal(lastCoords.lat, lastCoords.lon, 'Default: Oakton, VA');
+      }
+      setInterval(() => refreshLocal(lastCoords.lat, lastCoords.lon, document.getElementById('gpsStatus').textContent), 600000);
+    }
+
+    async function geocodeCity(query) {
+      const res = await fetch(`https://openstreetmap.org{encodeURIComponent(query)}`);
+      const data = await res.json();
+      if (!data.length) throw new Error(`City not found: ${query}`);
+      return { lat: parseFloat(data[0].lat), lon: parseFloat(data[0].lon), name: query };
+    }
+
+    function matchHourlyPeriod(periods, targetDate) {
+      const targetMs = targetDate.getTime();
+      let best = periods[0];
+      let bestDiff = Infinity;
+      for (const p of periods) {
+        const diff = Math.abs(new Date(p.startTime).getTime() - targetMs);
+        if (diff < bestDiff) { bestDiff = diff; best = p; }
+      }
+      return best;
+    }
+
+    async function updateRoute() {
+      const resultsDiv = document.getElementById('routeResults');
+      resultsDiv.innerHTML = 'Fetching NWS route data...';
+      routeLayer.clearLayers();
+
+      try {
+        const start = await geocodeCity(document.getElementById('startCity').value);
+        const end = await geocodeCity(document.getElementById('endCity').value);
+        const departDate = new Date(document.getElementById('departTime').value || Date.now());
+
+        const fractions = [0, 0.33, 0.66, 1];
+        const points = fractions.map(f => ({
+          lat: start.lat + (end.lat - start.lat) * f,
+          lon: start.lon + (end.lon - start.lon) * f,
+          fraction: f
+        }));
+
+        const R = 3958.8;
+        const dLat = (end.lat - start.lat) * Math.PI / 180;
+        const dLon = (end.lon - start.lon) * Math.PI / 180;
+        const a = Math.sin(dLat/2)**2 + Math.cos(start.lat*Math.PI/180)*Math.cos(end.lat*Math.PI/180)*Math.sin(dLon/2)**2;
+        const miles = R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a)) * 1.18;
+        const totalHours = miles / 55;
+
+        const latLngs = points.map(p => [p.lat, p.lon]);
+        L.polyline(latLngs, { color: '#38bdf8', weight: 4 }).addTo(routeLayer);
+        map.fitBounds(L.latLngBounds(latLngs), { padding: [30, 30] });
+
+        let html = '';
+        for (const pt of points) {
+          const eta = new Date(departDate.getTime() + pt.fraction * totalHours * 3600000);
+          const nws = await fetchNWSPoint(pt.lat, pt.lon);
+          const period = matchHourlyPeriod(nws.periods, eta);
+
+          L.marker([pt.lat, pt.lon]).addTo(routeLayer)
+            .bindPopup(`<strong>${nws.label}</strong><br>${eta.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})}: ${period.temperature}°F, ${period.shortForecast}`);
+
+          const alertsHtml = nws.alerts.map(al => `
+            <div class="alert-box"><strong>${al.properties.event}:</strong> ${al.properties.headline}</div>
+          `).join('');
+
+          html += `
+            <div class="waypoint">
+              <div class="wp-top">
+                <span>${nws.label}</span>
+                <span>ETA: ${eta.toLocaleDateString([], {month:'short', day:'numeric'})} ${eta.toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'})}</span>
+              </div>
+              <div><strong>${period.temperature}°${period.temperatureUnit}</strong> — ${period.shortForecast} (Wind: ${period.windSpeed} ${period.windDirection}, Precip: ${period.probabilityOfPrecipitation?.value ?? 0}%)</div>
+              ${alertsHtml}
+            </div>
+          `;
+        }
+        resultsDiv.innerHTML = html;
+      } catch (err) {
+        resultsDiv.innerHTML = `<span style="color:#ef4444;">Error: ${err.message}</span>`;
+      }
+    }
+
+    startAutoGPS();
+    updateRoute();
+  </script>
+</body>
+</html>
